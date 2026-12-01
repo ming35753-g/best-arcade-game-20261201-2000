@@ -1,59 +1,69 @@
-// A tiny static server for game/ (Node 22, standard library only), so the
-// game can be played locally without a build step:
-//   node serve.ts [--port 8080]
-// Serves game/ on http://localhost:8080. Development convenience only.
-import { createReadStream, statSync } from 'node:fs';
-import { createServer } from 'node:http';
-import { extname, join, normalize, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+// ORE RUSH — tiny dev server for play-testing.
+// Serves game/ at http://localhost:8080 (or --port <n>).
+// Static files only, no build step, nothing leaves the machine.
+import { createServer } from "node:http";
+import { readFile, stat } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-const root = resolve(fileURLToPath(new URL('./game', import.meta.url)));
-const args = process.argv.slice(2);
-const portIndex = args.indexOf('--port');
-const requested = portIndex === -1 ? 8080 : Number(args[portIndex + 1]);
-const port = Number.isInteger(requested) && requested > 0 && requested < 65536 ? requested : 8080;
+const here = path.dirname(fileURLToPath(import.meta.url));
+const gameDir = path.join(here, "game");
 
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.mjs': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
+const TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".svg": "image/svg+xml",
 };
 
-createServer((request, response) => {
-  const url = new URL(request.url ?? '/', 'http://localhost');
-  let pathname;
+function portFromArgs(): number {
+  const i = process.argv.indexOf("--port");
+  if (i !== -1 && process.argv[i + 1]) {
+    const n = parseInt(process.argv[i + 1], 10);
+    if (Number.isFinite(n)) return n;
+  }
+  const env = parseInt(process.env.PORT || "", 10);
+  return Number.isFinite(env) ? env : 8080;
+}
+
+const port = portFromArgs();
+
+const server = createServer(async (req, res) => {
   try {
-    pathname = decodeURIComponent(url.pathname);
-  } catch {
-    response.writeHead(400).end('bad request');
-    return;
+    const url = new URL(req.url || "/", "http://localhost");
+    let rel = decodeURIComponent(url.pathname);
+    if (rel === "/") rel = "/index.html";
+    // Never serve anything outside game/.
+    const target = path.normalize(path.join(gameDir, rel));
+    if (!target.startsWith(gameDir)) {
+      res.writeHead(403);
+      res.end("forbidden");
+      return;
+    }
+    const info = await stat(target);
+    if (!info.isFile()) {
+      res.writeHead(404);
+      res.end("not found");
+      return;
+    }
+    const body = await readFile(target);
+    res.writeHead(200, {
+      "content-type": TYPES[path.extname(target)] || "application/octet-stream",
+      "content-length": body.length,
+      "cache-control": "no-store",
+    });
+    res.end(body);
+  } catch (err) {
+    res.writeHead(404);
+    res.end("not found");
   }
-  if (pathname.endsWith('/')) pathname += 'index.html';
-  const file = resolve(join(root, normalize(pathname)));
-  if (file !== root && !file.startsWith(root + sep)) {
-    response.writeHead(403).end('forbidden');
-    return;
-  }
-  let size;
-  try {
-    const stats = statSync(file);
-    if (!stats.isFile()) throw new Error('not a file');
-    size = stats.size;
-  } catch {
-    response.writeHead(404).end('not found');
-    return;
-  }
-  response.writeHead(200, {
-    'content-type': MIME[extname(file).toLowerCase()] ?? 'application/octet-stream',
-    'content-length': size,
-    'cache-control': 'no-store',
-  });
-  createReadStream(file).pipe(response);
-}).listen(port, '127.0.0.1', () => {
-  console.log(`game/ is on http://localhost:${port}`);
+});
+
+server.listen(port, () => {
+  console.log(`ORE RUSH dev server: http://localhost:${port}/`);
 });

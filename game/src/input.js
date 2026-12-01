@@ -1,123 +1,181 @@
-// Keyboard, mouse and touch input, reduced to one control object per frame:
-//   { moveX, moveY, aimX, aimY, firing }
-// move is a -1..1 thrust direction, aim is a point in field coordinates the
-// ship shoots toward, firing is whether the trigger is held down. The world
-// never touches the DOM, so the autopilot behind ?shot= can drive the same
-// control shape without a keyboard.
-import { FIELD } from './config.js';
+// Keyboard + mouse + touch input for ORE RUSH.
+// The game loop asks this class for one control frame per step:
+//   { thrustX, thrustY, aimX, aimY, firing }
+// plus edge-triggered actions (start / pause / restart / mute) that the
+// main loop consumes once. All coordinates are in logical game pixels
+// (1280x800); the canvas transform from screen pixels is handled here.
 
 const MOVE_KEYS = {
-  ArrowLeft: [-1, 0],
-  KeyA: [-1, 0],
-  ArrowRight: [1, 0],
-  KeyD: [1, 0],
-  ArrowUp: [0, -1],
   KeyW: [0, -1],
-  ArrowDown: [0, 1],
+  ArrowUp: [0, -1],
   KeyS: [0, 1],
+  ArrowDown: [0, 1],
+  KeyA: [-1, 0],
+  ArrowLeft: [-1, 0],
+  KeyD: [1, 0],
+  ArrowRight: [1, 0],
 };
 
 export class Input {
   constructor(canvas) {
     this.canvas = canvas;
     this.keys = new Set();
-    this.mouseX = FIELD.width / 2;
-    this.mouseY = FIELD.height / 2 - 120;
-    this.mouseDown = false;
-    // One-shot actions, consumed by the main loop: pressed since last frame.
-    this.pressed = new Set();
-    this.scale = 1;
-    this.offsetX = 0;
-    this.offsetY = 0;
-
-    window.addEventListener('keydown', (event) => {
-      if (MOVE_KEYS[event.code] || event.code === 'Space') event.preventDefault();
-      if (!event.repeat) this.pressed.add(event.code);
-      this.keys.add(event.code);
-    });
-    window.addEventListener('keyup', (event) => this.keys.delete(event.code));
-    window.addEventListener('blur', () => {
-      this.keys.clear();
-      this.mouseDown = false;
-    });
-    canvas.addEventListener('mousemove', (event) => this.trackMouse(event));
-    canvas.addEventListener('mousedown', (event) => {
-      this.trackMouse(event);
-      this.mouseDown = true;
-      if (!event.repeat) this.pressed.add('MouseClick');
-    });
-    window.addEventListener('mouseup', () => {
-      this.mouseDown = false;
-    });
-    // Touch: drag to fly; the ship fires at what it faces while touching.
-    canvas.addEventListener('touchstart', (event) => {
-      event.preventDefault();
-      this.trackTouch(event);
-      this.mouseDown = true;
-      this.pressed.add('MouseClick');
-    }, { passive: false });
-    canvas.addEventListener('touchmove', (event) => {
-      event.preventDefault();
-      this.trackTouch(event);
-    }, { passive: false });
-    canvas.addEventListener('touchend', () => {
-      this.mouseDown = false;
-    });
+    this.mouse = { x: canvas.width / 2, y: canvas.height / 2 - 120, down: false };
+    // Touch: one finger steers (drag relative to the ship), a second
+    // finger — or a tap on the right side — fires.
+    this.touch = { active: false, id: -1, x: 0, y: 0, fireId: -1 };
+    this.pressedQueue = [];
+    this._bind();
   }
 
-  /** Tell input how the canvas maps to the logical field (set on resize). */
-  setTransform(scale, offsetX, offsetY) {
-    this.scale = scale;
-    this.offsetX = offsetX;
-    this.offsetY = offsetY;
-  }
-
-  trackMouse(event) {
-    const rect = this.canvas.getBoundingClientRect();
-    this.mouseX = (event.clientX - rect.left - this.offsetX) / this.scale;
-    this.mouseY = (event.clientY - rect.top - this.offsetY) / this.scale;
-  }
-
-  trackTouch(event) {
-    const touch = event.touches[0];
-    if (!touch) return;
-    const rect = this.canvas.getBoundingClientRect();
-    this.mouseX = (touch.clientX - rect.left - this.offsetX) / this.scale;
-    this.mouseY = (touch.clientY - rect.top - this.offsetY) / this.scale;
-  }
-
-  /** True once, for the frame right after the key or click went down. */
-  wasPressed(code) {
-    return this.pressed.has(code);
-  }
-
-  /** The control object for this frame. */
-  control() {
-    let moveX = 0;
-    let moveY = 0;
-    for (const code of this.keys) {
-      const dir = MOVE_KEYS[code];
-      if (dir) {
-        moveX += dir[0];
-        moveY += dir[1];
+  _bind() {
+    window.addEventListener("keydown", (e) => {
+      if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"].includes(e.code)) {
+        e.preventDefault();
       }
-    }
-    const length = Math.hypot(moveX, moveY);
-    if (length > 1) {
-      moveX /= length;
-      moveY /= length;
-    }
+      if (!e.repeat) {
+        this.keys.add(e.code);
+        if (["Enter", "KeyP", "KeyR", "KeyM", "Space"].includes(e.code)) {
+          this.pressedQueue.push(e.code);
+        }
+      }
+    });
+    window.addEventListener("keyup", (e) => {
+      this.keys.delete(e.code);
+    });
+    window.addEventListener("blur", () => {
+      this.keys.clear();
+      this.mouse.down = false;
+    });
+
+    this.canvas.addEventListener("mousemove", (e) => {
+      const p = this._toGame(e.clientX, e.clientY);
+      this.mouse.x = p.x;
+      this.mouse.y = p.y;
+    });
+    this.canvas.addEventListener("mousedown", (e) => {
+      const p = this._toGame(e.clientX, e.clientY);
+      this.mouse.x = p.x;
+      this.mouse.y = p.y;
+      this.mouse.down = true;
+      this.pressedQueue.push("MouseClick");
+    });
+    window.addEventListener("mouseup", () => {
+      this.mouse.down = false;
+    });
+    this.canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    // Touch controls: drag anywhere to thrust toward the finger, tap with
+    // a second finger (or hold a second touch) to fire at that point.
+    this.canvas.addEventListener(
+      "touchstart",
+      (e) => {
+        e.preventDefault();
+        for (const t of e.changedTouches) {
+          const p = this._toGame(t.clientX, t.clientY);
+          if (this.touch.id === -1) {
+            this.touch.id = t.identifier;
+            this.touch.active = true;
+            this.touch.x = p.x;
+            this.touch.y = p.y;
+          } else if (this.touch.fireId === -1) {
+            this.touch.fireId = t.identifier;
+            this.mouse.x = p.x;
+            this.mouse.y = p.y;
+            this.mouse.down = true;
+          }
+        }
+        this.pressedQueue.push("TouchTap");
+      },
+      { passive: false },
+    );
+    this.canvas.addEventListener(
+      "touchmove",
+      (e) => {
+        e.preventDefault();
+        for (const t of e.changedTouches) {
+          const p = this._toGame(t.clientX, t.clientY);
+          if (t.identifier === this.touch.id) {
+            this.touch.x = p.x;
+            this.touch.y = p.y;
+          } else if (t.identifier === this.touch.fireId) {
+            this.mouse.x = p.x;
+            this.mouse.y = p.y;
+          }
+        }
+      },
+      { passive: false },
+    );
+    const endTouch = (e) => {
+      for (const t of e.changedTouches) {
+        if (t.identifier === this.touch.id) {
+          this.touch.id = -1;
+          this.touch.active = false;
+        }
+        if (t.identifier === this.touch.fireId) {
+          this.touch.fireId = -1;
+          this.mouse.down = false;
+        }
+      }
+    };
+    this.canvas.addEventListener("touchend", endTouch);
+    this.canvas.addEventListener("touchcancel", endTouch);
+  }
+
+  // Convert a client (screen) point into logical game coordinates.
+  _toGame(clientX, clientY) {
+    const rect = this.canvas.getBoundingClientRect();
     return {
-      moveX,
-      moveY,
-      aimX: this.mouseX,
-      aimY: this.mouseY,
-      firing: this.mouseDown || this.keys.has('Space'),
+      x: ((clientX - rect.left) / rect.width) * this.canvas.width,
+      y: ((clientY - rect.top) / rect.height) * this.canvas.height,
     };
   }
 
-  /** Clear the one-shot presses at the end of each frame. */
-  endFrame() {
-    this.pressed.clear();
+  // Was this action key pressed since the last consume? (edge trigger)
+  consume(action) {
+    const i = this.pressedQueue.indexOf(action);
+    if (i === -1) return false;
+    this.pressedQueue.splice(i, 1);
+    return true;
+  }
+
+  // Drain all queued actions (used when changing screens).
+  clearQueue() {
+    this.pressedQueue.length = 0;
+  }
+
+  // One control frame for the simulation. `ship` is the player state, used
+  // only to turn a touch drag into a thrust direction.
+  read(ship) {
+    let tx = 0;
+    let ty = 0;
+    for (const code of this.keys) {
+      const d = MOVE_KEYS[code];
+      if (d) {
+        tx += d[0];
+        ty += d[1];
+      }
+    }
+    if (this.touch.active && ship) {
+      const dx = this.touch.x - ship.x;
+      const dy = this.touch.y - ship.y;
+      const len = Math.hypot(dx, dy);
+      if (len > 24) {
+        tx += dx / len;
+        ty += dy / len;
+      }
+    }
+    const mag = Math.hypot(tx, ty);
+    if (mag > 1) {
+      tx /= mag;
+      ty /= mag;
+    }
+    return {
+      thrustX: tx,
+      thrustY: ty,
+      aimX: this.mouse.x,
+      aimY: this.mouse.y,
+      firing: this.mouse.down || this.keys.has("Space"),
+    };
   }
 }

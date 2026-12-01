@@ -1,187 +1,268 @@
-// ORE RUSH renderer: everything the player sees, drawn on one canvas in
-// the logical 960x600 field. The main loop scales the canvas to the window;
-// this file only ever thinks in field coordinates. Neon line art on deep
-// space: bold shapes, high contrast, the nearest threat always brightest.
-import { FIELD, PLAYER, ORE } from './config.js';
+// ORE RUSH — all canvas drawing. The renderer only reads the world; it
+// never changes it. One frame = background, field, ship, effects, HUD,
+// then whichever screen (title / pause / game over) is active.
 
-export const SCREEN_TITLE = 'title';
-export const SCREEN_PLAY = 'play';
-export const SCREEN_PAUSE = 'pause';
-export const SCREEN_OVER = 'over';
+import { CFG, PALETTE } from "./config.js";
+import { makeRng } from "./random.js";
 
-const ROCK_COLORS = {
-  large: '#8fd8ff',
-  medium: '#a8e0ff',
-  small: '#c8ecff',
-  gold: '#ffd94d',
-  hunter: '#ff5d7a',
-};
+const W = CFG.view.width;
+const H = CFG.view.height;
 
-function roundRect(ctx, x, y, w, h, r) {
+// Deterministic starfield: same seed, same sky, every run.
+export function createStarfield(seed, count) {
+  const rng = makeRng(seed ^ 0x9e3779b9);
+  const stars = [];
+  for (let i = 0; i < count; i++) {
+    stars.push({
+      x: rng.range(0, W),
+      y: rng.range(0, H),
+      r: rng.range(0.6, 2.1),
+      tw: rng.range(0, Math.PI * 2),
+      tint: rng.pick(["#cfe6ff", "#ffffff", "#ffd9a0", "#b8fff1"]),
+    });
+  }
+  return stars;
+}
+
+function drawBackground(ctx, stars, time) {
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, PALETTE.bgTop);
+  grad.addColorStop(1, PALETTE.bgBottom);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Faint nebula blobs, fixed in place.
+  ctx.save();
+  ctx.globalAlpha = 0.5;
+  nebula(ctx, 220, 180, 260, "rgba(64, 80, 220, 0.16)");
+  nebula(ctx, 1060, 620, 300, "rgba(160, 60, 180, 0.13)");
+  nebula(ctx, 900, 140, 200, "rgba(40, 180, 160, 0.10)");
+  ctx.restore();
+
+  // Grid, barely there, to give motion a reference.
+  ctx.strokeStyle = PALETTE.grid;
+  ctx.lineWidth = 1;
   ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + w, y, x + w, y + h, r);
-  ctx.arcTo(x + w, y + h, x, y + h, r);
-  ctx.arcTo(x, y + h, x, y, r);
-  ctx.arcTo(x, y, x + w, y, r);
-  ctx.closePath();
+  for (let x = 0; x <= W; x += 80) {
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, H);
+  }
+  for (let y = 0; y <= H; y += 80) {
+    ctx.moveTo(0, y);
+    ctx.lineTo(W, y);
+  }
+  ctx.stroke();
+
+  // Twinkling stars.
+  for (const s of stars) {
+    const a = 0.45 + 0.4 * Math.sin(time * 1.4 + s.tw);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = s.tint;
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function nebula(ctx, x, y, r, color) {
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, color);
+  g.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
 }
 
 function drawRock(ctx, rock, time) {
-  const color = ROCK_COLORS[rock.kind];
   ctx.save();
   ctx.translate(rock.x, rock.y);
-  ctx.rotate(rock.rotation);
+  ctx.rotate(rock.angle);
+  const n = rock.shape.length;
   ctx.beginPath();
-  for (let i = 0; i < rock.points.length; i += 1) {
-    const a = (i / rock.points.length) * Math.PI * 2;
-    const r = rock.radius * rock.points[i];
-    const px = Math.cos(a) * r;
-    const py = Math.sin(a) * r;
-    if (i === 0) ctx.moveTo(px, py);
-    else ctx.lineTo(px, py);
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * Math.PI * 2;
+    const r = rock.radius * rock.shape[i];
+    if (i === 0) ctx.moveTo(Math.cos(a) * r, Math.sin(a) * r);
+    else ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
   }
   ctx.closePath();
-  ctx.fillStyle = rock.kind === 'gold' ? 'rgba(255,217,77,0.16)' : 'rgba(20,32,54,0.9)';
+  ctx.fillStyle = rock.gold ? "#3a2a08" : PALETTE.rockCore;
   ctx.fill();
-  ctx.lineWidth = rock.kind === 'gold' ? 3 : 2;
-  ctx.strokeStyle = rock.flash > 0 ? '#ffffff' : color;
-  ctx.shadowColor = color;
-  ctx.shadowBlur = rock.kind === 'gold' ? 18 : 10;
+  ctx.lineWidth = rock.size === "large" ? 3 : 2;
+  ctx.strokeStyle = rock.gold ? PALETTE.goldRock : rock.hunter ? PALETTE.hunter : PALETTE.rock;
+  ctx.shadowColor = ctx.strokeStyle;
+  ctx.shadowBlur = 12;
   ctx.stroke();
   ctx.shadowBlur = 0;
-  // Cracks and a core: a rock reads as a rock, not a blob.
+  // Cracks: a few inner lines so the rock reads as stone, not a blob.
+  ctx.strokeStyle = "rgba(255,255,255,0.14)";
+  ctx.lineWidth = 1;
   ctx.beginPath();
   ctx.moveTo(-rock.radius * 0.4, -rock.radius * 0.2);
   ctx.lineTo(0, rock.radius * 0.1);
-  ctx.lineTo(rock.radius * 0.35, -rock.radius * 0.35);
-  ctx.strokeStyle = rock.kind === 'gold' ? 'rgba(255,217,77,0.7)' : 'rgba(143,216,255,0.45)';
-  ctx.lineWidth = 1.5;
+  ctx.lineTo(rock.radius * 0.45, -rock.radius * 0.35);
   ctx.stroke();
-  if (rock.kind === 'gold') {
-    ctx.fillStyle = '#fff3b0';
+  if (rock.hunter) {
+    // The hunter's eye: the nearest threat is easy to spot.
+    ctx.fillStyle = "#ff3d81";
     ctx.beginPath();
-    ctx.arc(0, 0, 4 + Math.sin(time * 5) * 1.5, 0, Math.PI * 2);
+    ctx.arc(rock.radius * 0.25, 0, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#fff";
+    ctx.beginPath();
+    ctx.arc(rock.radius * 0.25, 0, 2, 0, Math.PI * 2);
     ctx.fill();
   }
-  if (rock.kind === 'hunter') {
-    // The hunter's eye: the player can see which rock is chasing them.
-    ctx.fillStyle = '#ff8fa3';
-    ctx.beginPath();
-    ctx.arc(rock.radius * 0.3, 0, 4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#1a0a12';
-    ctx.beginPath();
-    ctx.arc(rock.radius * 0.3, 0, 1.8, 0, Math.PI * 2);
-    ctx.fill();
+  if (rock.gold) {
+    ctx.fillStyle = PALETTE.goldRock;
+    ctx.font = "bold 13px monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("Au", 0, 1);
   }
   ctx.restore();
 }
 
 function drawOre(ctx, ore) {
-  const color = ore.gold ? '#ffd94d' : '#7df9ff';
-  const blink = ore.life < 2 ? (Math.sin(ore.life * 14) > 0 ? 1 : 0.35) : 1;
+  const pulse = 1 + 0.18 * Math.sin(ore.bob);
+  const r = ore.radius * pulse;
   ctx.save();
   ctx.translate(ore.x, ore.y);
-  ctx.rotate(ore.rotation);
-  ctx.globalAlpha = blink;
-  ctx.shadowColor = color;
-  ctx.shadowBlur = 12;
-  ctx.fillStyle = color;
+  ctx.rotate(ore.bob * 0.4);
+  ctx.fillStyle = ore.gold ? PALETTE.goldOre : PALETTE.ore;
+  ctx.shadowColor = ctx.fillStyle;
+  ctx.shadowBlur = 10;
   ctx.beginPath();
-  ctx.moveTo(0, -ore.radius);
-  ctx.lineTo(ore.radius * 0.7, 0);
-  ctx.lineTo(0, ore.radius);
-  ctx.lineTo(-ore.radius * 0.7, 0);
+  ctx.moveTo(0, -r);
+  ctx.lineTo(r * 0.7, 0);
+  ctx.lineTo(0, r);
+  ctx.lineTo(-r * 0.7, 0);
   ctx.closePath();
   ctx.fill();
   ctx.shadowBlur = 0;
-  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.fillStyle = "rgba(255,255,255,0.85)";
   ctx.beginPath();
-  ctx.moveTo(0, -ore.radius * 0.55);
-  ctx.lineTo(ore.radius * 0.32, 0);
-  ctx.lineTo(0, ore.radius * 0.55);
-  ctx.lineTo(-ore.radius * 0.32, 0);
-  ctx.closePath();
+  ctx.arc(-r * 0.2, -r * 0.25, r * 0.22, 0, Math.PI * 2);
   ctx.fill();
   ctx.restore();
 }
 
-function drawPowerup(ctx, up) {
-  const colors = { spread: '#ffb347', shield: '#7df9ff', magnet: '#c58cff' };
-  const labels = { spread: '3X', shield: 'SH', magnet: 'MG' };
-  const color = colors[up.kind];
-  const pulse = 1 + Math.sin(up.pulse * 6) * 0.12;
+function drawPowerup(ctx, item, time) {
+  const colors = { spread: PALETTE.spread, shield: PALETTE.shield, magnet: PALETTE.magnet };
+  const letters = { spread: "S", shield: "H", magnet: "M" };
+  const names = { spread: "SPREAD", shield: "SHIELD", magnet: "MAGNET" };
+  const color = colors[item.kind];
+  const bob = Math.sin(time * 3 + item.x) * 3;
   ctx.save();
-  ctx.translate(up.x, up.y);
-  ctx.scale(pulse, pulse);
-  ctx.shadowColor = color;
-  ctx.shadowBlur = 14;
-  ctx.fillStyle = 'rgba(16,24,44,0.95)';
+  ctx.translate(item.x, item.y + bob);
+  ctx.fillStyle = "rgba(5, 10, 30, 0.85)";
   ctx.strokeStyle = color;
   ctx.lineWidth = 2;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 14;
   ctx.beginPath();
-  ctx.arc(0, 0, up.radius, 0, Math.PI * 2);
+  ctx.arc(0, 0, item.radius, 0, Math.PI * 2);
   ctx.fill();
   ctx.stroke();
   ctx.shadowBlur = 0;
   ctx.fillStyle = color;
-  ctx.font = 'bold 10px "Segoe UI", system-ui, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(labels[up.kind], 0, 0.5);
+  ctx.font = "bold 16px monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(letters[item.kind], 0, 1);
+  ctx.font = "10px monospace";
+  ctx.fillStyle = PALETTE.dimText;
+  ctx.fillText(names[item.kind], 0, item.radius + 12);
   ctx.restore();
 }
 
 function drawShip(ctx, p, time) {
+  // Blink while invulnerable so the player can see the grace period.
+  if (p.invuln > 0 && Math.floor(time * 12) % 2 === 0) return;
   ctx.save();
   ctx.translate(p.x, p.y);
-  // Blink while invulnerable: the player can see exactly when it ends.
-  if (p.invulnerable > 0 && Math.floor(time * 10) % 2 === 0) ctx.globalAlpha = 0.35;
-  ctx.rotate(p.aim);
-  // Thruster flame, longer when moving fast.
-  const speed = Math.hypot(p.vx, p.vy);
-  const flame = 10 + Math.min(14, speed * 0.04) + Math.sin(time * 40) * 3;
-  ctx.fillStyle = p.spread > 0 ? '#ffb347' : '#ff9a3d';
+  ctx.rotate(p.angle);
+  // Thruster flame, flickering with time (not Math.random, so a staged
+  // screenshot renders the same flame every time).
+  if (p.thrusting) {
+    const flick = 14 + 8 * Math.sin(time * 31) + 4 * Math.sin(time * 57);
+    const grad = ctx.createLinearGradient(-14, 0, -14 - flick - 12, 0);
+    grad.addColorStop(0, "rgba(255, 220, 90, 0.95)");
+    grad.addColorStop(1, "rgba(255, 90, 40, 0)");
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.moveTo(-13, -6);
+    ctx.lineTo(-14 - flick - 10, 0);
+    ctx.lineTo(-13, 6);
+    ctx.closePath();
+    ctx.fill();
+  }
+  // Hull: a swept neon dart.
+  ctx.fillStyle = "#0b2b3a";
+  ctx.strokeStyle = PALETTE.ship;
+  ctx.lineWidth = 2.5;
+  ctx.shadowColor = PALETTE.ship;
+  ctx.shadowBlur = 16;
   ctx.beginPath();
-  ctx.moveTo(-12, 5);
-  ctx.lineTo(-12 - flame, 0);
-  ctx.lineTo(-12, -5);
-  ctx.closePath();
-  ctx.fill();
-  // Hull: a swept dart, cyan body with a white cockpit.
-  ctx.shadowColor = '#5ec8ff';
-  ctx.shadowBlur = 14;
-  ctx.fillStyle = '#12365e';
-  ctx.strokeStyle = '#5ec8ff';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(18, 0);
-  ctx.lineTo(-12, 11);
-  ctx.lineTo(-7, 0);
-  ctx.lineTo(-12, -11);
+  ctx.moveTo(20, 0);
+  ctx.lineTo(-12, -12);
+  ctx.lineTo(-6, 0);
+  ctx.lineTo(-12, 12);
   ctx.closePath();
   ctx.fill();
   ctx.stroke();
   ctx.shadowBlur = 0;
-  ctx.fillStyle = '#dff4ff';
+  // Cockpit.
+  ctx.fillStyle = PALETTE.shipCore;
   ctx.beginPath();
-  ctx.arc(5, 0, 4, 0, Math.PI * 2);
+  ctx.arc(6, 0, 4, 0, Math.PI * 2);
   ctx.fill();
   ctx.restore();
-  // Shield ring, while the shield power-up lasts.
-  if (p.shield > 0) {
-    ctx.save();
-    ctx.translate(p.x, p.y);
-    ctx.strokeStyle = `rgba(125,249,255,${0.5 + Math.sin(time * 6) * 0.25})`;
-    ctx.lineWidth = 2.5;
-    ctx.shadowColor = '#7df9ff';
-    ctx.shadowBlur = 12;
+}
+
+function drawShieldRing(ctx, p, time) {
+  ctx.save();
+  ctx.translate(p.x, p.y);
+  ctx.strokeStyle = "rgba(125, 140, 255, 0.8)";
+  ctx.lineWidth = 2;
+  ctx.shadowColor = "#7d8cff";
+  ctx.shadowBlur = 12;
+  ctx.setLineDash([10, 8]);
+  ctx.lineDashOffset = -time * 30;
+  ctx.beginPath();
+  ctx.arc(0, 0, p.radius + 10, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawParticles(ctx, particles) {
+  for (const pt of particles) {
+    const a = Math.max(0, pt.life / pt.maxLife);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = pt.color;
     ctx.beginPath();
-    ctx.arc(0, 0, PLAYER.radius + 10, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.restore();
+    ctx.arc(pt.x, pt.y, pt.size * a + 0.5, 0, Math.PI * 2);
+    ctx.fill();
   }
+  ctx.globalAlpha = 1;
+}
+
+function drawFloaters(ctx, floaters) {
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = "bold 16px monospace";
+  for (const f of floaters) {
+    const a = Math.max(0, f.life / f.maxLife);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = f.color;
+    ctx.shadowColor = f.color;
+    ctx.shadowBlur = 8;
+    ctx.fillText(f.text, f.x, f.y);
+  }
+  ctx.shadowBlur = 0;
+  ctx.globalAlpha = 1;
 }
 
 function drawHeart(ctx, x, y, size, filled) {
@@ -190,307 +271,329 @@ function drawHeart(ctx, x, y, size, filled) {
   ctx.scale(size / 16, size / 16);
   ctx.beginPath();
   ctx.moveTo(0, 5);
-  ctx.bezierCurveTo(-8, -3, -5, -9, 0, -4);
-  ctx.bezierCurveTo(5, -9, 8, -3, 0, 5);
+  ctx.bezierCurveTo(-9, -3, -6, -11, 0, -5);
+  ctx.bezierCurveTo(6, -11, 9, -3, 0, 5);
   ctx.closePath();
-  ctx.fillStyle = filled ? '#ff5d7a' : 'rgba(255,93,122,0.18)';
-  ctx.strokeStyle = '#ff5d7a';
-  ctx.lineWidth = 1.5;
-  ctx.fill();
-  ctx.stroke();
-  ctx.restore();
-}
-
-function drawHud(ctx, s) {
-  // Top bar: wave left, score centre, lives right. Always on screen and
-  // readable at a glance — the judge's first criterion.
-  ctx.save();
-  ctx.textBaseline = 'alphabetic';
-  ctx.fillStyle = 'rgba(8,12,24,0.55)';
-  roundRect(ctx, 0, 0, FIELD.width, 52, 0);
-  ctx.fill();
-
-  ctx.fillStyle = '#8fd8ff';
-  ctx.font = 'bold 15px "Segoe UI", system-ui, sans-serif';
-  ctx.textAlign = 'left';
-  ctx.fillText(`WAVE ${s.wave}`, 16, 32);
-
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 26px "Segoe UI", system-ui, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText(s.score.toLocaleString('en-US'), FIELD.width / 2, 34);
-  ctx.fillStyle = '#8fa8c8';
-  ctx.font = '11px "Segoe UI", system-ui, sans-serif';
-  ctx.fillText('SCORE', FIELD.width / 2, 48);
-
-  // One filled heart per life (never more than six shown), so the count on
-  // screen is always the count the game is actually keeping.
-  const shownLives = Math.min(s.lives, 6);
-  for (let i = 0; i < shownLives; i += 1) {
-    drawHeart(ctx, FIELD.width - 24 - i * 26, 24, 15, true);
-  }
-  if (s.lives > shownLives) {
-    ctx.fillStyle = '#ff8fa3';
-    ctx.font = 'bold 13px "Segoe UI", system-ui, sans-serif';
-    ctx.textAlign = 'right';
-    ctx.fillText(`+${s.lives - shownLives}`, FIELD.width - 24 - shownLives * 26, 29);
-  }
-  ctx.fillStyle = '#8fa8c8';
-  ctx.font = '11px "Segoe UI", system-ui, sans-serif';
-  ctx.textAlign = 'right';
-  ctx.fillText('LIVES', FIELD.width - 24 - shownLives * 26 - (s.lives > shownLives ? 28 : 4), 28);
-
-  // Combo meter under the score: it fills as the streak grows.
-  if (s.combo > 1) {
-    const w = 130;
-    const x = FIELD.width / 2 - w / 2;
-    ctx.fillStyle = 'rgba(125,249,255,0.2)';
-    roundRect(ctx, x, 56, w, 6, 3);
+  if (filled) {
+    ctx.fillStyle = "#ff5470";
+    ctx.shadowColor = "#ff5470";
+    ctx.shadowBlur = 10;
     ctx.fill();
-    ctx.fillStyle = '#7df9ff';
-    roundRect(ctx, x, 56, w * (s.comboTimer / ORE.comboWindow), 6, 3);
-    ctx.fill();
-    ctx.fillStyle = '#7df9ff';
-    ctx.font = 'bold 13px "Segoe UI", system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText(`COMBO x${s.combo}`, FIELD.width / 2, 80);
-  }
-
-  // Active power-ups with their remaining seconds, bottom left.
-  const p = s.player;
-  const active = [];
-  if (p.spread > 0) active.push(['SPREAD', '#ffb347', p.spread]);
-  if (p.shield > 0) active.push(['SHIELD', '#7df9ff', p.shield]);
-  if (p.magnet > 0) active.push(['MAGNET', '#c58cff', p.magnet]);
-  active.forEach(([label, color, left], i) => {
-    const y = FIELD.height - 18 - i * 24;
-    ctx.textAlign = 'left';
-    ctx.fillStyle = color;
-    ctx.font = 'bold 12px "Segoe UI", system-ui, sans-serif';
-    ctx.fillText(`${label} ${Math.ceil(left)}s`, 16, y);
-  });
-  ctx.fillStyle = '#5f7a9e';
-  ctx.font = '11px "Segoe UI", system-ui, sans-serif';
-  ctx.textAlign = 'right';
-  ctx.fillText('M mute · P pause', FIELD.width - 16, FIELD.height - 18);
-  ctx.restore();
-}
-
-function drawToasts(ctx, s) {
-  ctx.save();
-  ctx.textAlign = 'center';
-  s.toasts.forEach((toast, i) => {
-    const alpha = Math.min(1, toast.life);
-    ctx.globalAlpha = alpha;
-    ctx.fillStyle = 'rgba(8,12,24,0.72)';
-    const w = ctx.measureText(toast.text).width + 28;
-    roundRect(ctx, FIELD.width / 2 - w / 2, FIELD.height - 96 - i * 34, w, 26, 13);
-    ctx.fill();
-    ctx.fillStyle = '#dff4ff';
-    ctx.font = '13px "Segoe UI", system-ui, sans-serif';
-    ctx.fillText(toast.text, FIELD.width / 2, FIELD.height - 78 - i * 34);
-  });
-  ctx.restore();
-}
-
-function drawBanner(ctx, s) {
-  if (s.waveState !== 'banner') return;
-  const progress = 1 - s.waveTimer / 2.2;
-  const alpha = progress < 0.15 ? progress / 0.15 : progress > 0.8 ? (1 - progress) / 0.2 : 1;
-  const scale = 1 + (1 - Math.min(1, progress * 3)) * 0.25;
-  ctx.save();
-  ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
-  ctx.translate(FIELD.width / 2, FIELD.height / 2 - 60);
-  ctx.scale(scale, scale);
-  ctx.textAlign = 'center';
-  ctx.shadowColor = '#5ec8ff';
-  ctx.shadowBlur = 24;
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 52px "Segoe UI", system-ui, sans-serif';
-  ctx.fillText(`WAVE ${s.wave}`, 0, 0);
-  ctx.shadowBlur = 0;
-  ctx.fillStyle = '#8fd8ff';
-  ctx.font = '16px "Segoe UI", system-ui, sans-serif';
-  ctx.fillText(s.wave === 1 ? 'Clear every rock to advance' : 'More rocks. Faster rocks. Stay sharp.', 0, 32);
-  ctx.restore();
-}
-
-function drawBackground(ctx, s, time) {
-  const gradient = ctx.createLinearGradient(0, 0, 0, FIELD.height);
-  gradient.addColorStop(0, '#070b1a');
-  gradient.addColorStop(0.55, '#0a1030');
-  gradient.addColorStop(1, '#120a24');
-  ctx.fillStyle = gradient;
-  ctx.fillRect(0, 0, FIELD.width, FIELD.height);
-  // Soft nebula glows, fixed in the field so they never distract.
-  const nebula = (x, y, r, color) => {
-    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
-    g.addColorStop(0, color);
-    g.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = g;
-    ctx.fillRect(x - r, y - r, r * 2, r * 2);
-  };
-  nebula(180, 130, 220, 'rgba(94,140,255,0.14)');
-  nebula(790, 470, 260, 'rgba(197,140,255,0.10)');
-  nebula(700, 110, 160, 'rgba(255,93,122,0.07)');
-  // Stars, twinkling slowly.
-  for (const star of s.stars) {
-    const a = 0.35 + Math.sin(time * 1.5 + star.twinkle) * 0.3;
-    ctx.globalAlpha = Math.max(0.08, a);
-    ctx.fillStyle = '#cfe4ff';
-    ctx.fillRect(star.x, star.y, star.size, star.size);
-  }
-  ctx.globalAlpha = 1;
-}
-
-export function drawWorld(ctx, s, time) {
-  ctx.save();
-  if (s.shake > 0.2) {
-    ctx.translate((Math.random() - 0.5) * s.shake, (Math.random() - 0.5) * s.shake);
-  }
-  drawBackground(ctx, s, time);
-  for (const ore of s.ores) drawOre(ctx, ore);
-  for (const up of s.powerups) drawPowerup(ctx, up);
-  for (const rock of s.rocks) drawRock(ctx, rock, time);
-  // Bullets: short glowing streaks along their travel.
-  ctx.save();
-  ctx.strokeStyle = '#ffe9a8';
-  ctx.lineWidth = 3;
-  ctx.lineCap = 'round';
-  ctx.shadowColor = '#ffd94d';
-  ctx.shadowBlur = 8;
-  for (const b of s.bullets) {
-    ctx.beginPath();
-    ctx.moveTo(b.x - b.vx * 0.016, b.y - b.vy * 0.016);
-    ctx.lineTo(b.x, b.y);
+  } else {
+    ctx.strokeStyle = "rgba(255, 84, 112, 0.4)";
+    ctx.lineWidth = 1.5;
     ctx.stroke();
   }
   ctx.restore();
-  if (s.player.alive) drawShip(ctx, s.player, time);
-  // Particles.
-  for (const pt of s.particles) {
-    ctx.globalAlpha = Math.max(0, pt.life / pt.maxLife);
-    ctx.fillStyle = pt.color;
-    ctx.fillRect(pt.x - pt.size / 2, pt.y - pt.size / 2, pt.size, pt.size);
+}
+
+// ---------------------------------------------------------------------------
+// HUD
+// ---------------------------------------------------------------------------
+
+function drawHud(ctx, world) {
+  const snap = world;
+  // Score, big and centred.
+  ctx.textAlign = "center";
+  ctx.textBaseline = "alphabetic";
+  ctx.fillStyle = PALETTE.text;
+  ctx.shadowColor = "#4df3ff";
+  ctx.shadowBlur = 14;
+  ctx.font = "bold 44px monospace";
+  ctx.fillText(String(snap.score).padStart(6, "0"), W / 2, 52);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = PALETTE.dimText;
+  ctx.font = "13px monospace";
+  ctx.fillText("S C O R E", W / 2, 74);
+
+  // Combo bar under the score.
+  if (snap.combo > 1) {
+    const mult = Math.min(snap.combo, CFG.combo.maxMult);
+    const frac = Math.max(0, snap.comboTimer / CFG.combo.windowSeconds);
+    const barW = 150;
+    const bx = W / 2 - barW / 2;
+    ctx.fillStyle = "rgba(255, 255, 255, 0.12)";
+    ctx.fillRect(bx, 86, barW, 8);
+    ctx.fillStyle = mult >= CFG.combo.maxMult ? "#ffd94d" : "#7dffb0";
+    ctx.fillRect(bx, 86, barW * frac, 8);
+    ctx.fillStyle = mult >= CFG.combo.maxMult ? "#ffd94d" : "#eaf6ff";
+    ctx.font = "bold 16px monospace";
+    ctx.fillText("COMBO x" + mult, W / 2, 116);
+  }
+
+  // Wave, top-left.
+  ctx.textAlign = "left";
+  ctx.fillStyle = PALETTE.text;
+  ctx.font = "bold 22px monospace";
+  ctx.fillText("WAVE " + snap.wave, 24, 44);
+  ctx.fillStyle = PALETTE.dimText;
+  ctx.font = "13px monospace";
+  ctx.fillText("ROCKS LEFT: " + snap.rocks.length, 24, 66);
+
+  // Lives as hearts, top-right.
+  const lives = snap.lives;
+  const shown = Math.min(lives, 6);
+  for (let i = 0; i < shown; i++) {
+    drawHeart(ctx, W - 30 - i * 30, 40, 18, true);
+  }
+  if (lives > 6) {
+    ctx.fillStyle = PALETTE.text;
+    ctx.font = "bold 16px monospace";
+    ctx.textAlign = "right";
+    ctx.fillText("+" + (lives - 6), W - 30 - shown * 30 + 12, 46);
+  }
+  ctx.textAlign = "right";
+  ctx.fillStyle = PALETTE.dimText;
+  ctx.font = "13px monospace";
+  ctx.fillText("LIVES", W - 24, 66);
+
+  // Power-up timers, bottom-left.
+  const timers = [];
+  if (snap.power.spread > 0) timers.push(["SPREAD", snap.power.spread, PALETTE.spread]);
+  if (snap.power.shield > 0) timers.push(["SHIELD", snap.power.shield, PALETTE.shield]);
+  if (snap.power.magnet > 0) timers.push(["MAGNET", snap.power.magnet, PALETTE.magnet]);
+  ctx.textAlign = "left";
+  timers.forEach(([name, t, color], i) => {
+    const y = H - 24 - i * 24;
+    ctx.fillStyle = color;
+    ctx.font = "bold 14px monospace";
+    ctx.fillText(name + " " + Math.ceil(t) + "s", 24, y);
+    ctx.fillStyle = "rgba(255,255,255,0.15)";
+    ctx.fillRect(150, y - 10, 90, 6);
+    const total = name === "SPREAD" ? 14 : name === "SHIELD" ? 20 : 16;
+    ctx.fillStyle = color;
+    ctx.fillRect(150, y - 10, 90 * Math.max(0, t / total), 6);
+  });
+
+  // Tutorial toasts, bottom-centre.
+  ctx.textAlign = "center";
+  ctx.font = "15px monospace";
+  let toastY = H - 44;
+  for (const toast of snap.toasts) {
+    if (toast.shown && toast.life > 0) {
+      ctx.globalAlpha = Math.min(1, toast.life);
+      ctx.fillStyle = "#cfe6ff";
+      ctx.fillText(toast.text, W / 2, toastY);
+      toastY -= 24;
+    }
   }
   ctx.globalAlpha = 1;
-  // Floating score text.
-  ctx.save();
-  ctx.textAlign = 'center';
-  ctx.font = 'bold 14px "Segoe UI", system-ui, sans-serif';
-  for (const t of s.texts) {
-    ctx.globalAlpha = Math.min(1, t.life);
-    ctx.fillStyle = t.color;
-    ctx.fillText(t.text, t.x, t.y);
+
+  // Wave banner, centre.
+  if (snap.banner) {
+    const a = Math.min(1, snap.banner.t);
+    ctx.globalAlpha = a;
+    ctx.textAlign = "center";
+    ctx.fillStyle = PALETTE.text;
+    ctx.shadowColor = "#4df3ff";
+    ctx.shadowBlur = 18;
+    ctx.font = "bold 52px monospace";
+    ctx.fillText(snap.banner.text, W / 2, H / 2 - 40);
+    ctx.shadowBlur = 0;
+    if (snap.banner.sub) {
+      ctx.fillStyle = PALETTE.dimText;
+      ctx.font = "18px monospace";
+      ctx.fillText(snap.banner.sub, W / 2, H / 2 - 8);
+    }
+    ctx.globalAlpha = 1;
   }
-  ctx.restore();
-  ctx.restore();
 }
 
-function drawPanel(ctx, x, y, w, h) {
-  ctx.save();
-  ctx.fillStyle = 'rgba(6,10,22,0.82)';
-  roundRect(ctx, x, y, w, h, 18);
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(143,216,255,0.4)';
+// ---------------------------------------------------------------------------
+// Screens
+// ---------------------------------------------------------------------------
+
+function panel(ctx, x, y, w, h) {
+  ctx.fillStyle = "rgba(4, 8, 24, 0.82)";
+  ctx.strokeStyle = "rgba(77, 243, 255, 0.45)";
   ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, 14);
+  ctx.fill();
   ctx.stroke();
+}
+
+export function drawTitle(ctx, best) {
+  ctx.save();
+  ctx.fillStyle = "rgba(4, 8, 24, 0.45)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+
+  // Logo.
+  ctx.fillStyle = "#4df3ff";
+  ctx.shadowColor = "#4df3ff";
+  ctx.shadowBlur = 26;
+  ctx.font = "bold 96px monospace";
+  ctx.fillText("ORE RUSH", W / 2, 250);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = "#ffd94d";
+  ctx.shadowColor = "#ffd94d";
+  ctx.shadowBlur = 16;
+  ctx.font = "bold 30px monospace";
+  ctx.fillText("— N E O N   S A L V A G E —", W / 2, 300);
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = PALETTE.text;
+  ctx.font = "18px monospace";
+  ctx.fillText("Blast the rocks. Grab the ore. Chain the combo to x8.", W / 2, 352);
+  ctx.fillStyle = PALETTE.dimText;
+  ctx.font = "16px monospace";
+  ctx.fillText("Gold rocks pay 4x · Hunters steer at you from wave 3", W / 2, 382);
+
+  // Controls card.
+  panel(ctx, W / 2 - 300, 420, 600, 150);
+  ctx.fillStyle = PALETTE.text;
+  ctx.font = "16px monospace";
+  const lines = [
+    "WASD / ARROWS ......... FLY",
+    "MOUSE ................. AIM",
+    "CLICK / SPACE ......... FIRE",
+    "P PAUSE · M MUTE · R RESTART",
+  ];
+  lines.forEach((line, i) => ctx.fillText(line, W / 2, 452 + i * 28));
+
+  if (best > 0) {
+    ctx.fillStyle = PALETTE.gold;
+    ctx.font = "bold 18px monospace";
+    ctx.fillText("BEST SCORE  " + best.toLocaleString("en-US"), W / 2, 610);
+  }
+
+  // Start prompt, gently pulsing.
+  const pulse = 0.65 + 0.35 * Math.sin(Date.now() / 350);
+  ctx.globalAlpha = pulse;
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "bold 22px monospace";
+  ctx.fillText("PRESS ENTER OR CLICK TO START", W / 2, 668);
+  ctx.globalAlpha = 1;
   ctx.restore();
 }
 
-export function drawScreen(ctx, screen, s, time, best) {
-  drawWorld(ctx, s, time);
-  if (screen === SCREEN_PLAY || screen === SCREEN_PAUSE) {
-    drawHud(ctx, s);
-    drawBanner(ctx, s);
-    drawToasts(ctx, s);
-  }
-  if (screen === SCREEN_TITLE) {
-    ctx.save();
-    ctx.fillStyle = 'rgba(4,6,16,0.55)';
-    ctx.fillRect(0, 0, FIELD.width, FIELD.height);
-    drawPanel(ctx, FIELD.width / 2 - 330, 92, 660, 396);
-    ctx.textAlign = 'center';
-    ctx.shadowColor = '#5ec8ff';
-    ctx.shadowBlur = 28;
-    ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 64px "Segoe UI", system-ui, sans-serif';
-    ctx.fillText('ORE RUSH', FIELD.width / 2, 178);
+export function drawPause(ctx) {
+  ctx.save();
+  ctx.fillStyle = "rgba(4, 8, 24, 0.6)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = PALETTE.text;
+  ctx.shadowColor = "#4df3ff";
+  ctx.shadowBlur = 18;
+  ctx.font = "bold 56px monospace";
+  ctx.fillText("PAUSED", W / 2, H / 2 - 10);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = PALETTE.dimText;
+  ctx.font = "18px monospace";
+  ctx.fillText("Press P to resume · R to restart", W / 2, H / 2 + 34);
+  ctx.restore();
+}
+
+export function drawGameOver(ctx, world, best, isNewBest) {
+  ctx.save();
+  ctx.fillStyle = "rgba(4, 8, 24, 0.62)";
+  ctx.fillRect(0, 0, W, H);
+  panel(ctx, W / 2 - 320, 170, 640, 430);
+  ctx.textAlign = "center";
+
+  ctx.fillStyle = "#ff5470";
+  ctx.shadowColor = "#ff5470";
+  ctx.shadowBlur = 18;
+  ctx.font = "bold 54px monospace";
+  ctx.fillText("GAME OVER", W / 2, 250);
+  ctx.shadowBlur = 0;
+
+  if (isNewBest) {
+    ctx.fillStyle = "#ffd94d";
+    ctx.shadowColor = "#ffd94d";
+    ctx.shadowBlur = 12;
+    ctx.font = "bold 22px monospace";
+    ctx.fillText("★ NEW BEST ★", W / 2, 292);
     ctx.shadowBlur = 0;
-    ctx.fillStyle = '#7df9ff';
-    ctx.font = 'bold 20px "Segoe UI", system-ui, sans-serif';
-    ctx.fillText('— NEON SALVAGE —', FIELD.width / 2, 212);
-    ctx.fillStyle = '#dff4ff';
-    ctx.font = '16px "Segoe UI", system-ui, sans-serif';
-    ctx.fillText('Blast the rocks. Grab the ore. Chain the combo.', FIELD.width / 2, 252);
-    ctx.fillText('Gold rocks pay big. Hunters chase you. Don\'t get hit.', FIELD.width / 2, 278);
-    ctx.fillStyle = '#8fa8c8';
-    ctx.font = '15px "Segoe UI", system-ui, sans-serif';
-    ctx.fillText('WASD / arrows — fly      Mouse — aim      Click / SPACE — fire', FIELD.width / 2, 322);
-    ctx.fillText('P — pause      M — mute      R — restart', FIELD.width / 2, 348);
-    const pulse = 0.65 + Math.sin(time * 4) * 0.35;
-    ctx.globalAlpha = pulse;
-    ctx.fillStyle = '#ffd94d';
-    ctx.font = 'bold 20px "Segoe UI", system-ui, sans-serif';
-    ctx.fillText('CLICK OR PRESS ENTER TO START', FIELD.width / 2, 402);
-    ctx.globalAlpha = 1;
-    if (best > 0) {
-      ctx.fillStyle = '#8fa8c8';
-      ctx.font = '15px "Segoe UI", system-ui, sans-serif';
-      ctx.fillText(`BEST  ${best.toLocaleString('en-US')}`, FIELD.width / 2, 448);
+  }
+
+  ctx.fillStyle = PALETTE.dimText;
+  ctx.font = "15px monospace";
+  ctx.fillText("F I N A L   S C O R E", W / 2, 330);
+  ctx.fillStyle = "#ffffff";
+  ctx.shadowColor = "#4df3ff";
+  ctx.shadowBlur = 14;
+  ctx.font = "bold 58px monospace";
+  ctx.fillText(String(world.score).padStart(6, "0"), W / 2, 392);
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = PALETTE.text;
+  ctx.font = "18px monospace";
+  const rows = [
+    "WAVE REACHED .... " + world.wave,
+    "ROCKS DESTROYED . " + world.rocksDestroyed,
+    "ORE COLLECTED ... " + world.oreCollected,
+    "BEST SCORE ...... " + best.toLocaleString("en-US"),
+  ];
+  rows.forEach((row, i) => ctx.fillText(row, W / 2, 440 + i * 30));
+
+  const pulse = 0.65 + 0.35 * Math.sin(Date.now() / 350);
+  ctx.globalAlpha = pulse;
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "bold 20px monospace";
+  ctx.fillText("PRESS R TO PLAY AGAIN", W / 2, 576);
+  ctx.globalAlpha = 1;
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------------------
+// Frame entry point. `ui` carries the screen and meta state from main.js.
+// ---------------------------------------------------------------------------
+
+export function render(ctx, world, stars, ui) {
+  const time = ui.time;
+  ctx.save();
+  // Screen shake, applied to the whole field.
+  if (world.shake > 0) {
+    const s = world.shake;
+    ctx.translate((Math.sin(time * 91) + Math.sin(time * 47)) * s * 0.35, (Math.cos(time * 83) + Math.sin(time * 59)) * s * 0.35);
+  }
+  drawBackground(ctx, stars, time);
+  if (ui.screen !== "title") {
+    for (const rock of world.rocks) drawRock(ctx, rock, time);
+    for (const ore of world.ores) drawOre(ctx, ore);
+    for (const item of world.powerups) drawPowerup(ctx, item, time);
+    // Bullets: short glowing streaks.
+    for (const b of world.bullets) {
+      ctx.strokeStyle = PALETTE.bullet;
+      ctx.lineWidth = 3;
+      ctx.shadowColor = PALETTE.bullet;
+      ctx.shadowBlur = 8;
+      ctx.beginPath();
+      ctx.moveTo(b.x - b.vx * 0.02, b.y - b.vy * 0.02);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
     }
-    ctx.restore();
-  }
-  if (screen === SCREEN_PAUSE) {
-    ctx.save();
-    ctx.fillStyle = 'rgba(4,6,16,0.6)';
-    ctx.fillRect(0, 0, FIELD.width, FIELD.height);
-    ctx.textAlign = 'center';
-    ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 44px "Segoe UI", system-ui, sans-serif';
-    ctx.fillText('PAUSED', FIELD.width / 2, FIELD.height / 2 - 10);
-    ctx.fillStyle = '#8fd8ff';
-    ctx.font = '16px "Segoe UI", system-ui, sans-serif';
-    ctx.fillText('Press P or click to keep playing', FIELD.width / 2, FIELD.height / 2 + 28);
-    ctx.restore();
-  }
-  if (screen === SCREEN_OVER) {
-    drawHud(ctx, s);
-    ctx.save();
-    ctx.fillStyle = 'rgba(10,4,10,0.62)';
-    ctx.fillRect(0, 0, FIELD.width, FIELD.height);
-    drawPanel(ctx, FIELD.width / 2 - 300, 118, 600, 344);
-    ctx.textAlign = 'center';
-    ctx.shadowColor = '#ff5d7a';
-    ctx.shadowBlur = 24;
-    ctx.fillStyle = '#ff8fa3';
-    ctx.font = 'bold 52px "Segoe UI", system-ui, sans-serif';
-    ctx.fillText('GAME OVER', FIELD.width / 2, 196);
     ctx.shadowBlur = 0;
-    ctx.fillStyle = '#8fa8c8';
-    ctx.font = '15px "Segoe UI", system-ui, sans-serif';
-    ctx.fillText('FINAL SCORE', FIELD.width / 2, 240);
-    ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 54px "Segoe UI", system-ui, sans-serif';
-    ctx.fillText(s.score.toLocaleString('en-US'), FIELD.width / 2, 302);
-    ctx.fillStyle = '#dff4ff';
-    ctx.font = '16px "Segoe UI", system-ui, sans-serif';
-    ctx.fillText(`Wave ${s.wave}  ·  ${s.rocksDestroyed} rocks destroyed  ·  ${s.oreCollected} ore collected`, FIELD.width / 2, 340);
-    if (s.score >= best && s.score > 0) {
-      ctx.fillStyle = '#ffd94d';
-      ctx.font = 'bold 17px "Segoe UI", system-ui, sans-serif';
-      ctx.fillText('★ NEW BEST SCORE ★', FIELD.width / 2, 374);
-    } else if (best > 0) {
-      ctx.fillStyle = '#8fa8c8';
-      ctx.font = '15px "Segoe UI", system-ui, sans-serif';
-      ctx.fillText(`Best  ${best.toLocaleString('en-US')}`, FIELD.width / 2, 374);
+    if (world.player.alive) {
+      drawShip(ctx, world.player, time);
+      if (world.power.shield > 0) drawShieldRing(ctx, world.player, time);
     }
-    const pulse = 0.65 + Math.sin(time * 4) * 0.35;
-    ctx.globalAlpha = pulse;
-    ctx.fillStyle = '#ffd94d';
-    ctx.font = 'bold 18px "Segoe UI", system-ui, sans-serif';
-    ctx.fillText('PRESS R OR CLICK TO PLAY AGAIN', FIELD.width / 2, 424);
-    ctx.globalAlpha = 1;
-    ctx.restore();
+    drawParticles(ctx, world.particles);
+    drawFloaters(ctx, world.floaters);
+  }
+  ctx.restore();
+
+  // Hit flash: a red wash over everything, fading fast.
+  if (world.hitFlash > 0) {
+    ctx.fillStyle = "rgba(255, 40, 70, " + Math.min(0.35, world.hitFlash) + ")";
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  if (ui.screen === "title") {
+    drawTitle(ctx, ui.best);
+  } else {
+    drawHud(ctx, world);
+    if (ui.screen === "paused") drawPause(ctx);
+    else if (ui.screen === "over") drawGameOver(ctx, world, ui.best, ui.newBest);
+  }
+
+  // Mute indicator, bottom-right.
+  if (ui.muted) {
+    ctx.textAlign = "right";
+    ctx.fillStyle = PALETTE.dimText;
+    ctx.font = "13px monospace";
+    ctx.fillText("MUTED (M)", W - 24, H - 24);
   }
 }

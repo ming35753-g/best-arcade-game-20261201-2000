@@ -1,133 +1,161 @@
-// The screenshot scenes behind ?shot=start|play|end. Each one plays the
-// real rules forward from a fresh world for a fixed number of steps, steered
-// by a simple autopilot, so the frame is what a short game really looks
-// like — and the same seed always gives the same frame. The play pilot
-// hunts rocks and ore and keeps its distance; the end pilot flies blind
-// and never fires, so the rocks catch it: a genuine game over, not a
-// staged one.
-import { FIELD, STEP } from './config.js';
-import { EVENT_OVER } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+// Autopilot and screenshot staging for ORE RUSH.
+//
+// The autopilot plays the game the way a decent human would: it aims at
+// the nearest rock, holds fire, steers toward ore, and veers away from
+// rocks that get too close. The same autopilot drives the staged
+// screenshots (?shot=start|play|end), so every shot is a deterministic
+// render of real play from its seed — no hand-placed scenery.
 
-const START_SECONDS = 6;
-const PLAY_SECONDS = 30;
-const END_LIMIT_SECONDS = 300;
-const SAMPLE = 1 / 30;
+import { CFG } from "./config.js";
+import { createWorld, stepWorld } from "./world.js";
 
-/** The nearest rock to the ship, or null when the field is clear. */
-function nearestRock(state) {
-  let best = null;
-  let bestDist = Infinity;
-  for (const rock of state.rocks) {
-    const d = Math.hypot(rock.x - state.player.x, rock.y - state.player.y);
-    if (d < bestDist) {
-      bestDist = d;
-      best = rock;
+const W = CFG.view.width;
+const H = CFG.view.height;
+const STEP = 1 / 60;
+
+// One autopilot control frame for the given world.
+// mode "play": skilled play. mode "doom": flies into rocks, never fires —
+// a fast, deterministic road to the game-over screen.
+export function autopilotControl(world, mode) {
+  const p = world.player;
+  const idle = { thrustX: 0, thrustY: 0, aimX: p.x, aimY: p.y - 100, firing: false };
+  if (!p.alive || world.over) return idle;
+
+  if (mode === "doom") {
+    // Steer straight at the nearest rock and never shoot.
+    let best = null;
+    let bestD = Infinity;
+    for (const rock of world.rocks) {
+      const d = Math.hypot(rock.x - p.x, rock.y - p.y);
+      if (d < bestD) {
+        bestD = d;
+        best = rock;
+      }
+    }
+    if (!best) return idle;
+    const dx = best.x - p.x;
+    const dy = best.y - p.y;
+    const len = Math.hypot(dx, dy) || 1;
+    return { thrustX: dx / len, thrustY: dy / len, aimX: best.x, aimY: best.y, firing: false };
+  }
+
+  // --- skilled play ---------------------------------------------------------
+  // Aim at the nearest rock (prefer small ones: they are worth the same
+  // ore and die in one hit).
+  let target = null;
+  let targetScore = Infinity;
+  for (const rock of world.rocks) {
+    const d = Math.hypot(rock.x - p.x, rock.y - p.y);
+    const weight = rock.size === "small" ? 0.7 : rock.size === "medium" ? 0.9 : 1;
+    const score = d * weight;
+    if (score < targetScore) {
+      targetScore = score;
+      target = rock;
     }
   }
-  return best;
-}
 
-/** The nearest ore chunk, or null. */
-function nearestOre(state) {
-  let best = null;
-  let bestDist = Infinity;
-  for (const ore of state.ores) {
-    const d = Math.hypot(ore.x - state.player.x, ore.y - state.player.y);
-    if (d < bestDist) {
-      bestDist = d;
-      best = ore;
-    }
-  }
-  return best;
-}
-
-/**
- * One control object for a step. The pilot steers toward the nearest ore
- * when it is close, otherwise toward a firing position on the nearest
- * rock, and veers away from any rock that gets too close. It always fires
- * at the nearest rock.
- */
-function autopilot(state) {
-  const p = state.player;
-  const rock = nearestRock(state);
-  const ore = nearestOre(state);
-  let tx = FIELD.width / 2;
-  let ty = FIELD.height / 2;
-  let aimX = p.x;
-  let aimY = p.y - 100;
-  if (rock) {
-    aimX = rock.x;
-    aimY = rock.y;
-    // Hold about 260 away from the rock: close enough to hit, far enough
-    // to dodge when it splits.
-    const d = Math.hypot(rock.x - p.x, rock.y - p.y) || 1;
-    const want = 260;
-    const toward = d > want + 30 ? 1 : d < want - 60 ? -1 : 0;
-    tx = p.x + ((rock.x - p.x) / d) * toward * 120;
-    ty = p.y + ((rock.y - p.y) / d) * toward * 120;
-  }
-  if (ore) {
+  // Steer: ore first when it is close, otherwise keep a standoff from the
+  // nearest rock and drift toward the target.
+  let tx = 0;
+  let ty = 0;
+  let nearOre = null;
+  let oreD = Infinity;
+  for (const ore of world.ores) {
     const d = Math.hypot(ore.x - p.x, ore.y - p.y);
-    if (d < 240) {
-      tx = ore.x;
-      ty = ore.y;
+    if (d < oreD) {
+      oreD = d;
+      nearOre = ore;
     }
   }
-  // Dodge: push away from any rock inside 110.
-  let avoidX = 0;
-  let avoidY = 0;
-  for (const r of state.rocks) {
-    const dx = p.x - r.x;
-    const dy = p.y - r.y;
+  if (nearOre && oreD < 320) {
+    tx = (nearOre.x - p.x) / oreD;
+    ty = (nearOre.y - p.y) / oreD;
+  } else if (target) {
+    // Hold a standoff: close in when far, back off when too close.
+    const dx = target.x - p.x;
+    const dy = target.y - p.y;
     const d = Math.hypot(dx, dy) || 1;
-    if (d < 110 + r.radius) {
-      const push = (110 + r.radius - d) / 110;
-      avoidX += (dx / d) * push;
-      avoidY += (dy / d) * push;
+    const want = 260;
+    const toward = d > want ? 1 : -0.9;
+    tx = (dx / d) * toward;
+    ty = (dy / d) * toward;
+  }
+
+  // Dodge: a rock inside 110px pushes the ship away, hard.
+  for (const rock of world.rocks) {
+    const dx = p.x - rock.x;
+    const dy = p.y - rock.y;
+    const d = Math.hypot(dx, dy) || 1;
+    if (d < 120) {
+      const push = (120 - d) / 60;
+      tx += (dx / d) * push;
+      ty += (dy / d) * push;
     }
   }
-  tx += avoidX * 160;
-  ty += avoidY * 160;
-  const dx = tx - p.x;
-  const dy = ty - p.y;
-  const dist = Math.hypot(dx, dy) || 1;
-  const dead = 12;
-  const moveX = dist > dead ? dx / dist : 0;
-  const moveY = dist > dead ? dy / dist : 0;
-  return { moveX, moveY, aimX, aimY, firing: rock !== null };
-}
 
-/** The blind pilot: drifts in a slow circle, never fires, never dodges. */
-function blindPilot(state) {
-  const p = state.player;
-  const t = state.time;
+  // Stay off the walls: steer back inside a margin.
+  const margin = 90;
+  if (p.x < margin) tx += (margin - p.x) / margin;
+  if (p.x > W - margin) tx -= (p.x - (W - margin)) / margin;
+  if (p.y < margin) ty += (margin - p.y) / margin;
+  if (p.y > H - margin) ty -= (p.y - (H - margin)) / margin;
+
+  const mag = Math.hypot(tx, ty);
+  if (mag > 1) {
+    tx /= mag;
+    ty /= mag;
+  }
+
   return {
-    moveX: Math.cos(t * 0.4),
-    moveY: Math.sin(t * 0.4),
-    aimX: p.x,
-    aimY: p.y - 100,
-    firing: false,
+    thrustX: tx,
+    thrustY: ty,
+    aimX: target ? target.x : p.x,
+    aimY: target ? target.y : p.y - 100,
+    firing: !!target,
   };
 }
 
-/**
- * Set `world` to the named scene (start, play or end; any other name is
- * start) and return the screen to draw over it and the best score to show.
- */
-export function stageShot(name, world) {
-  world.reset();
-  if (name !== 'play' && name !== 'end') {
-    for (let i = 0; i < START_SECONDS / STEP; i += 1) {
-      world.step(STEP, { moveX: 0, moveY: 0, aimX: world.state.player.x, aimY: world.state.player.y - 100, firing: false });
+// Fast-forward a world by `seconds` of skilled autopilot play, stepping at
+// a fixed 60 Hz so the result depends only on the seed.
+export function simulatePlay(world, seconds, mode) {
+  const steps = Math.round(seconds / STEP);
+  for (let i = 0; i < steps; i++) {
+    if (world.over) break;
+    stepWorld(world, STEP, autopilotControl(world, mode || "play"));
+  }
+  return world;
+}
+
+// Stage a world for a screenshot. Returns { world, screen }.
+//   start: the title screen over a fresh wave-1 field.
+//   play:  ~24 s of autopilot play (wave 2-3, combo running).
+//   end:   autopilot flies into rocks until the game-over screen shows.
+export function stageShot(kind, seed) {
+  if (kind === "start") {
+    const world = createWorld(seed);
+    return { world, screen: "title" };
+  }
+  if (kind === "play") {
+    const world = createWorld(seed);
+    simulatePlay(world, 24, "play");
+    // Settle into a busy moment: never freeze on an empty just-cleared
+    // field or under a wave banner — keep playing until rocks are live
+    // and the banner has faded (at most 10 extra seconds).
+    for (let extra = 0; extra < 10; extra += 0.5) {
+      if (world.rocks.length > 0 && !world.banner) break;
+      simulatePlay(world, 0.5, "play");
     }
-    return { screen: SCREEN_TITLE, best: 0 };
+    return { world, screen: "playing" };
   }
-  const pilot = name === 'end' ? blindPilot : autopilot;
-  const limit = name === 'end' ? END_LIMIT_SECONDS : PLAY_SECONDS;
-  for (let i = 0; i < limit / STEP; i += 1) {
-    if (world.step(STEP, pilot(world.state)).flags & EVENT_OVER) break;
+  if (kind === "end") {
+    const world = createWorld(seed);
+    // Play well first so the game-over panel shows a real final score,
+    // then fly into the rocks until the ship is gone (cap: 3 minutes).
+    simulatePlay(world, 20, "play");
+    for (let t = 0; t < 180 && !world.over; t += STEP) {
+      stepWorld(world, STEP, autopilotControl(world, "doom"));
+    }
+    return { world, screen: "over" };
   }
-  const over = world.state.over;
-  return { screen: over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
+  return { world: createWorld(seed), screen: "title" };
 }
